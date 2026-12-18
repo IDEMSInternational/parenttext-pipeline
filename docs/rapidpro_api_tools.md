@@ -15,6 +15,7 @@ Available steps:
 * `process_deletion_requests`: Permanently delete contacts (and their runs/messages) if they belong to a specific "deletion request" group.
 * `export_contacts`: Export a CSV of contacts including group memberships and specific contact fields.
 * `upload_contacts_to_group`: Read a CSV of contacts and add them to a group, creating the group if it does not already exist.
+* `export_flow_runs`: Download every flow run, and the results saved during those runs, to CSV.
 
 Add `--dry-run` (or `-d`) to skip the actions that write to RapidPro (deletions, group creation, adding contacts to a group), e.g.:
 
@@ -81,3 +82,20 @@ uuid
 6a53b7a4-3f1b-4b2c-9c2e-1f0a9d1c4e77
 b1c9f0d2-8e44-4a1f-9b8a-2c7d5e3f6a10
 ```
+
+#### `export_flow_runs`
+
+| Variable | Description | How to find it |
+| --- | --- | --- |
+| `FLOW_RUNS_OUTPUT_DIR` | *(Optional)* folder to write the export to. | Defaults to `flow_runs`. Use a new folder for each export. |
+| `FLOW_RUNS_AFTER` | *(Optional)* only download runs modified after this time, e.g. `2026-12-01T00:00:00Z`. | Useful for fetching runs that changed while a full export was running; the step prints the time to use when it finishes. |
+| `DENYLIST_FIELDS` | *(Optional)* comma-separated contact field keys holding personal data. | The same setting as for `export_contacts`. |
+
+The step writes two files, which join on `run_uuid`:
+
+* `flow_runs.csv`: one row per run, with its flow, contact UUID, dates, whether the contact responded and how the run ended.
+* `flow_run_results.csv`: one row per result saved during a run, with its key, value and category.
+
+Progress is saved after every page of 250 runs. A large workspace can take an hour or more; if the step stops for any reason (a network error, a rate limit it cannot wait out, Ctrl+C), run the same command again and it continues where it left off. Rate limits and temporary server errors are retried automatically, and the step stops with an error rather than writing an incomplete export that looks finished.
+
+Contact names and URNs are never written; contacts are identified by UUID, as in `export_contacts`. Survey answers are often saved under generic result keys such as `variable`, so a result key alone does not show whether an answer is private. Instead, the step reads the flow definitions and leaves out every result from flows that save a result into a `DENYLIST_FIELDS` field (the runs themselves are still listed). Other results may still contain personal data typed by users, so handle the files accordingly.

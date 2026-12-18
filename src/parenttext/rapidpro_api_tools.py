@@ -6,12 +6,14 @@ Currently supported operations:
     - process_deletion_requests: Deletes messages, runs, and contacts for users in a specific group.
     - export_contacts: Exports contact data to CSV with allowlisted fields and group memberships.
     - upload_contacts_to_group: Adds contacts listed in a CSV to a group, creating the group if needed.
+    - export_flow_runs: Downloads every flow run, and the results saved in them, to CSV.
 
 Usage:
     python -m parenttext.rapidpro_api_tools --steps count_flow_runs
     python -m parenttext.rapidpro_api_tools --steps process_deletion_requests --dry-run
     python -m parenttext.rapidpro_api_tools --steps export_contacts
     python -m parenttext.rapidpro_api_tools --steps upload_contacts_to_group
+    python -m parenttext.rapidpro_api_tools --steps export_flow_runs
 """
 
 import argparse
@@ -19,7 +21,8 @@ import csv
 import os
 import requests
 import time
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 from dotenv import load_dotenv
 from os import getenv
 import json
@@ -587,6 +590,227 @@ def generate_pie_charts(data):
     return all_charts
 
 
+FLOW_RUN_FIELDS = [
+    "run_uuid", "flow_uuid", "flow_name", "contact_uuid", "start_uuid", "responded",
+    "created_on", "modified_on", "exited_on", "exit_type",
+]
+FLOW_RUN_RESULT_FIELDS = [
+    "run_uuid", "flow_name", "contact_uuid", "key", "name", "value", "category",
+    "node_uuid", "time",
+]
+MAX_FETCH_ATTEMPTS = 8
+
+
+class FlowRunExportError(Exception):
+    pass
+
+
+def normalise_field_key(name):
+    return "_".join(name.split()).lower()
+
+
+def flow_run_row(run):
+    return {
+        "run_uuid": run["uuid"],
+        "flow_uuid": run["flow"]["uuid"],
+        "flow_name": run["flow"]["name"],
+        "contact_uuid": run["contact"]["uuid"],
+        "start_uuid": (run.get("start") or {}).get("uuid"),
+        "responded": run["responded"],
+        "created_on": run["created_on"],
+        "modified_on": run["modified_on"],
+        "exited_on": run["exited_on"],
+        "exit_type": run["exit_type"],
+    }
+
+
+def flow_run_result_rows(run, private_flows):
+    if run["flow"]["uuid"] in private_flows:
+        return
+    for key, result in (run.get("values") or {}).items():
+        yield {
+            "run_uuid": run["uuid"],
+            "flow_name": run["flow"]["name"],
+            "contact_uuid": run["contact"]["uuid"],
+            "key": key,
+            "name": result.get("name"),
+            "value": result.get("value"),
+            "category": result.get("category"),
+            "node_uuid": result.get("node"),
+            "time": result.get("time"),
+        }
+
+
+def fetch_page(session, url):
+    """
+    Get one page, waiting out rate limits and retrying temporary failures.
+    Unlike get_all_results, this raises rather than stopping early, so an
+    export is never silently cut short.
+    """
+    for attempt in range(1, MAX_FETCH_ATTEMPTS + 1):
+        wait = min(2**attempt, 60)
+        try:
+            response = session.get(url, timeout=120)
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After", "")
+                wait = int(retry_after) + 1 if retry_after.isdigit() else 60
+                problem = "rate limited"
+            elif response.status_code >= 500:
+                problem = f"server error {response.status_code}"
+            else:
+                response.raise_for_status()
+                return response.json()
+        except (requests.ConnectionError, requests.Timeout, ValueError) as e:
+            problem = type(e).__name__
+        if attempt < MAX_FETCH_ATTEMPTS:
+            print(f"    {problem}, retrying in {wait}s", flush=True)
+            time.sleep(wait)
+    raise FlowRunExportError(f"Gave up after {MAX_FETCH_ATTEMPTS} attempts ({problem})")
+
+
+def find_private_flows(session, host, denylist):
+    """
+    Return {uuid: name} of flows that save a result to a denylisted contact field.
+
+    Survey answers are often stored under generic result keys such as "variable",
+    so the result key alone does not show that an answer is private.
+    """
+    if not denylist:
+        return {}
+    uuids = []
+    url = f"{host}/api/v2/flows.json"
+    while url:
+        page = fetch_page(session, url)
+        uuids += [flow["uuid"] for flow in page["results"]]
+        url = page["next"]
+
+    private = {}
+    for i in range(0, len(uuids), 20):
+        query = {"flow": uuids[i:i + 20], "dependencies": "none"}
+        url = requests.Request("GET", f"{host}/api/v2/definitions.json", params=query).prepare().url
+        for flow in fetch_page(session, url)["flows"]:
+            for node in flow["nodes"]:
+                for action in node.get("actions", []):
+                    if (
+                        action["type"] == "set_contact_field"
+                        and action["field"]["key"] in denylist
+                        and "results" in action.get("value", "")
+                    ):
+                        private[flow["uuid"]] = flow["name"]
+    return private
+
+
+def save_export_progress(path, progress):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(progress, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def load_or_start_export(output_dir, host, after):
+    """Return saved progress, or create empty CSVs and new progress."""
+    progress_path = output_dir / "progress.json"
+    if progress_path.exists():
+        progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        if (progress["host"], progress["after"]) != (host, after):
+            raise FlowRunExportError(
+                f"{output_dir} holds an export with different settings. Use another FLOW_RUNS_OUTPUT_DIR."
+            )
+        if progress["next"] is None:
+            raise FlowRunExportError(
+                f"{output_dir} already holds a finished export. Use another FLOW_RUNS_OUTPUT_DIR."
+            )
+        print(f"  > Resuming after {progress['runs']:,} runs")
+        return progress
+
+    files = {"flow_runs.csv": FLOW_RUN_FIELDS, "flow_run_results.csv": FLOW_RUN_RESULT_FIELDS}
+    for name in files:
+        if (output_dir / name).exists():
+            raise FlowRunExportError(f"{output_dir / name} already exists. Use another FLOW_RUNS_OUTPUT_DIR.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sizes = {}
+    for name, fields in files.items():
+        with open(output_dir / name, "w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow(fields)
+        sizes[name] = os.path.getsize(output_dir / name)
+
+    query = {"paths": "false"}
+    if after:
+        query["after"] = after
+    first_url = requests.Request("GET", f"{host}/api/v2/runs.json", params=query).prepare().url
+    progress = {
+        "host": host,
+        "after": after,
+        "started_on": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "next": first_url,
+        "runs": 0,
+        "results": 0,
+        "sizes": sizes,
+    }
+    save_export_progress(progress_path, progress)
+    return progress
+
+
+def export_flow_runs(session, host, output_dir, after, private_flows, max_pages=None):
+    """Write runs page by page, saving progress after each so a rerun resumes."""
+    progress = load_or_start_export(output_dir, host, after)
+    run_path = output_dir / "flow_runs.csv"
+    result_path = output_dir / "flow_run_results.csv"
+
+    # Drop anything written after the last saved page, so resuming adds no duplicates.
+    for path in (run_path, result_path):
+        if path.stat().st_size < progress["sizes"][path.name]:
+            raise FlowRunExportError(f"{path} is shorter than expected, so this export cannot be resumed.")
+        os.truncate(path, progress["sizes"][path.name])
+
+    pages = 0
+    with open(run_path, "a", newline="", encoding="utf-8") as run_file, \
+            open(result_path, "a", newline="", encoding="utf-8") as result_file:
+        run_writer = csv.DictWriter(run_file, FLOW_RUN_FIELDS)
+        result_writer = csv.DictWriter(result_file, FLOW_RUN_RESULT_FIELDS)
+        while progress["next"] and (max_pages is None or pages < max_pages):
+            page = fetch_page(session, progress["next"])
+            for run in page["results"]:
+                run_writer.writerow(flow_run_row(run))
+                progress["runs"] += 1
+                for row in flow_run_result_rows(run, private_flows):
+                    result_writer.writerow(row)
+                    progress["results"] += 1
+            run_file.flush()
+            result_file.flush()
+            progress["sizes"] = {p.name: p.stat().st_size for p in (run_path, result_path)}
+            progress["next"] = page["next"]
+            save_export_progress(output_dir / "progress.json", progress)
+            pages += 1
+            if pages % 20 == 0 and page["results"]:
+                print(f"    {progress['runs']:,} runs, back to {page['results'][-1]['modified_on'][:10]}", flush=True)
+    return progress
+
+
+def step_export_flow_runs():
+    host = getenv("RAPIDPRO_URL").rstrip("/")
+    output_dir = Path(safe_getenv("FLOW_RUNS_OUTPUT_DIR", "flow_runs"))
+    after = safe_getenv("FLOW_RUNS_AFTER", "") or None
+    denylist = {normalise_field_key(f) for f in safe_getenv("DENYLIST_FIELDS", "").split(",") if f.strip()}
+    verify_ssl = safe_getenv("VERIFY_SSL", "true").lower() == "true"
+
+    session = requests.Session()
+    session.headers["Authorization"] = f"Token {env['RAPIDPRO_API_TOKEN']}"
+    session.verify = verify_ssl
+    try:
+        private_flows = find_private_flows(session, host, denylist)
+        for name in sorted(private_flows.values()):
+            print(f"  > Leaving out results from: {name}")
+        progress = export_flow_runs(session, host, output_dir, after, private_flows)
+    except (KeyboardInterrupt, FlowRunExportError, requests.RequestException) as e:
+        raise SystemExit(
+            f"  [!] Stopped: {e or 'interrupted'}. Run the same command again to resume."
+        )
+
+    print(f"  > {progress['runs']:,} runs and {progress['results']:,} results in {output_dir}")
+    print("  > Runs that changed during the download may be missing or out of date.")
+    print(f"    To fetch those, set FLOW_RUNS_AFTER={progress['started_on']} and a new FLOW_RUNS_OUTPUT_DIR.")
+
+
 step_dict = {
     "count_flow_runs": {
         "fn": step_count_flow_runs,
@@ -624,6 +848,15 @@ step_dict = {
             "RAPIDPRO_API_TOKEN",
             "RAPIDPRO_URL",
             "UPLOAD_GROUP_NAME"
+        ]
+    },
+    "export_flow_runs": {
+        "fn": step_export_flow_runs,
+        "start_msg": "Starting flow run export",
+        "end_msg": "Flow run export complete",
+        "required_env": [
+            "RAPIDPRO_API_TOKEN",
+            "RAPIDPRO_URL",
         ]
     },
 }
